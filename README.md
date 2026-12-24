@@ -4,7 +4,7 @@ Staff ask questions in their own words and get short answers taken **only** from
 
 It's a RAG (retrieval-augmented generation) app built with TypeScript, PostgreSQL and pgvector, Claude, and a set of evals that score it. The sample data is eight fictional policies for a fictional care home, Larchmere House.
 
-**[Try the browser demo →](https://caratacus888.github.io/policy-assistant/demo/)** (no install; AI answers work when it's opened on claude.ai)
+**[Try the browser demo →](https://caratacus888.github.io/policy-assistant/demo/)** (no install; AI answers work when it's opened on claude.ai. Switch between the staff and manager views at the top.)
 
 ![The policy assistant answering a question about a resident refusing medication, with quotes from the medication policy](docs/screenshot.png)
 
@@ -17,7 +17,7 @@ In a care home, a confident wrong answer about medication or safeguarding is wor
 3. **Ask Claude using only those sections.** The prompt tells it to answer only from the sources, to treat the sources and the question as data rather than instructions, and to quote the exact sentence behind each point. It replies in JSON.
 4. **Check the reply in code.** The JSON is validated (Zod). Every citation must name a section that was actually sent, and its quote must appear word for word in that section. Anything else is removed. If nothing checkable is left, the answer is hidden and the closest sections are shown instead.
 5. **Fixed safety rules.** Emergencies ("not breathing", "hit her head") always show a call-999 warning first. Questions about an individual resident's dose point to their care plan and MAR chart. Attempts to change the instructions ("ignore your instructions and…") are refused before any search or AI call.
-6. **Measure it.** `npm run eval` runs 39 questions with known answers and scores the search and the answers (below). CI runs it on every push and fails if search accuracy or safety drops.
+6. **Measure it.** `npm run eval` runs 39 questions with known answers and scores the search and the answers (below), along with response time and AI cost. CI runs it on every push and fails if search accuracy or safety drops.
 
 Without an Anthropic API key, the app still works: it shows the most relevant sentences from the best-matching section instead of an AI-written answer.
 
@@ -45,33 +45,43 @@ Needs Node.js 20 or later. Nothing else: the database is PGlite, which is real P
 ```
 npm install
 cp .env.example .env      # optional: add ANTHROPIC_API_KEY and VOYAGE_API_KEY
-npm start                 # http://localhost:3000
-npm test                  # 33 tests
+npm start                 # http://localhost:3000 — the first visit asks you to create a manager account
+npm test                  # 58 tests
 npm run eval              # scores the search and answers
+npm run eval -- --compare # keyword search vs keyword + vector search (needs VOYAGE_API_KEY)
 ```
 
-To use a PostgreSQL server instead, run `docker compose up`, which starts PostgreSQL 17 with pgvector and the app, or set `DATABASE_URL` in `.env`.
+To use a PostgreSQL server instead, run `docker compose up`, which starts PostgreSQL 17 with pgvector and the app, or set `DATABASE_URL` in `.env`. To run it on AWS (ECS Fargate, RDS PostgreSQL, Secrets Manager), see [infra/README.md](infra/README.md).
 
 ## What's in it
 
-- **Ask:** answer, checked quotes linked to the highlighted sentence in the policy, safety warnings, and thumbs up or down.
-- **Policies:** browse every policy and section.
-- **Add a policy:** upload a .md or .txt file or paste the text. It's split into sections and searchable straight away. A policy with the same code replaces the old version.
-- **Data:** questions asked, the share answered and not covered, **the questions the policies don't cover** (gaps the manager should fill), the most-used sections, unhelpful answers, and the latest eval scores.
+**For staff**
+- **Ask:** an answer with checked quotes linked to the highlighted sentence in the policy, safety warnings, and thumbs up or down.
+- **Follow-up questions:** "What if they refuse again tomorrow?" is understood in the context of the last question. Earlier answers are given to the AI as context only; the new answer must still quote the policies.
+- **Policies:** browse every policy, section and earlier version.
+
+**For managers**
+- **Add a policy:** upload a PDF, Word (.docx), .md or .txt file, or paste the text. Headings are found from the text size or numbering ("3. Recording") and become sections. Uploading a policy with the same code saves a new version and keeps the old one; answers say which version they came from.
+- **Review dates:** each policy has a next review date, and overdue policies are flagged (care homes must review policies regularly).
+- **Review list:** turn a question the policies didn't cover into a note for the next policy review.
+- **Data:** questions asked, the share answered and not covered, the questions the policies don't cover, the most-used sections, questions by person, unhelpful answers, response time (average and slowest 5%), AI tokens and estimated cost per answer, and the latest eval scores.
+- **Accounts:** staff can ask and read; managers can also add policies, see the data and manage accounts. Passwords are stored as salted scrypt hashes, sign-in sessions use HttpOnly cookies, and repeated wrong passwords are locked out for 10 minutes.
 
 | Folder | What's there |
 | --- | --- |
-| `src/core/` | Shared by the app and the demo: splitting policies into sections, the prompt, the checks, answering, the evals |
-| `src/db.ts` | PostgreSQL tables, full-text search, pgvector search and rank fusion |
-| `src/claude.ts` | Claude API (answers) and Voyage AI (embeddings) |
+| `src/core/` | Shared by the app and the demo: splitting policies into sections, the prompt, the checks, answering and follow-ups, reading PDF and Word text, the evals |
+| `src/db.ts` | PostgreSQL tables, full-text search, pgvector search and rank fusion, versions, the review list, usage |
+| `src/auth.ts` | Accounts, passwords and sign-in sessions |
+| `src/claude.ts` | Claude API (answers and token counts) and Voyage AI (embeddings) |
 | `src/server.ts` | The web app (Node's built-in HTTP server) |
 | `policies/` | The eight sample policies |
 | `evals/` | The eval questions, and results from the last run |
-| `tests/` | Vitest tests, including a fake AI that invents citations and returns broken JSON |
+| `tests/` | Vitest tests, including a fake AI that invents citations and returns broken JSON, and sample PDF and Word files |
+| `infra/` | AWS CloudFormation template (checked with cfn-lint in CI) and how to deploy it |
 | `demo/` | The browser demo, bundled from the same core code |
 
 ## Security notes
 
-Everything shown is HTML-escaped. Form posts from other websites are rejected. Uploads are limited to 1 MB of text. Queries are parameterised. The policy text and the question are sent to the AI inside tags and treated as data, and the citation check means text inside a policy can't make the AI's answer appear verified.
+Everything shown is HTML-escaped. Form posts from other websites are rejected, and the sign-in cookie is SameSite and HttpOnly. Only managers can change policies or see who asked what; people can only continue, and rate, their own conversations. Uploads are limited to 10 MB. Queries are parameterised. The policy text and the question are sent to the AI inside tags and treated as data, and the citation check means text inside a policy can't make the AI's answer appear verified. On AWS, every password and key lives in Secrets Manager.
 
 The sample policies are fictional and for demonstration only. They aren't real care guidance.

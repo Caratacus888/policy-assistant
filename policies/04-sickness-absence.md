@@ -1,5 +1,6 @@
 # Staff Sickness Absence Policy
 Code: SIC
+Review date: 2027-01-31
 
 ## 1. Purpose
 This policy explains what staff must do if they are too unwell to work, so that shifts can be covered and residents receive safe care.

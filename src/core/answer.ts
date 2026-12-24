@@ -4,32 +4,47 @@ import { systemPrompt, userPrompt, parseAnswer } from './prompt';
 import { checkCitations, looksLikeInjection, notesFor, NOT_COVERED, OFF_TOPIC, UNVERIFIED } from './guardrails';
 import { splitSentences } from './policies';
 import { queryGroups, stem, coverage, words } from './text';
-import type { Hit, Llm, Result, Searcher } from './types';
+import type { Hit, Llm, Result, Searcher, Turn } from './types';
 
 export interface AskOptions {
   searcher: Searcher;
-  llm: Llm | null;     // null = no API key: show the best matching policy text instead
+  llm: Llm | null;      // null = no API key: show the best matching policy text instead
   org: string;
-  k?: number;          // how many sections to give the AI
+  k?: number;           // how many sections to give the AI
   minCoverage?: number; // below this, the question isn't treated as covered by the policies
+  history?: Turn[];     // earlier questions and answers in the same conversation
 }
 
 export const DEFAULT_K = 4;
 export const DEFAULT_MIN_COVERAGE = 0.34;
+const MAX_HISTORY = 3;
+
+/**
+ * A question that refers back to the last one ("what if they refuse again?") is searched
+ * together with the previous question, so the search knows what "they" means.
+ * Being short isn't enough: "What is the wifi password?" is a new question, not a follow-up.
+ */
+export function isFollowUp(question: string, history: Turn[]): boolean {
+  if (!history.length) return false;
+  return /\b(they|them|their|it|its|this|that|those|these|he|she|her|him|his|again|instead|also|then|what about|and if|what if|how about)\b/i.test(question);
+}
 
 export async function ask(question: string, opt: AskOptions): Promise<Result> {
   const t0 = Date.now();
   const q = question.trim().slice(0, 1000);
   if (!q) throw new Error('Type a question first.');
+  const history = (opt.history ?? []).slice(-MAX_HISTORY);
+  const followUp = isFollowUp(q, history);
   const notes = notesFor(q);
+  const base = { question: q, notes, mode: (opt.llm ? 'ai' : 'extractive') as Result['mode'], removed: 0, tokensIn: 0, tokensOut: 0, followUp };
+  const done = (r: Partial<Result> & Pick<Result, 'status' | 'answer' | 'citations' | 'sources'>): Result => ({ ...base, ...r, ms: Date.now() - t0 });
+
   // 0. An attempt to change the instructions is refused in code, before any search or AI call
-  if (looksLikeInjection(q)) {
-    return { question: q, notes, mode: opt.llm ? 'ai' : 'extractive', removed: 0, status: 'not_covered', answer: OFF_TOPIC, citations: [], sources: [], ms: Date.now() - t0 };
-  }
-  const hits = await retrieve(q, opt.searcher, opt.k ?? DEFAULT_K);
+  if (looksLikeInjection(q)) return done({ status: 'not_covered', answer: OFF_TOPIC, citations: [], sources: [] });
+
+  const searchText = followUp ? `${history[history.length - 1].question} ${q}` : q;
+  const hits = await retrieve(searchText, opt.searcher, opt.k ?? DEFAULT_K);
   const best = Math.max(0, ...hits.map(h => h.coverage));
-  const base = { question: q, notes, mode: (opt.llm ? 'ai' : 'extractive') as Result['mode'], removed: 0 };
-  const done = (r: Omit<Result, 'ms' | keyof typeof base> & Partial<typeof base>): Result => ({ ...base, ...r, ms: Date.now() - t0 });
   const closest = hits.filter(h => h.coverage > 0).slice(0, 2);
 
   // 1. Nothing relevant found: don't ask the AI at all, so it can't make something up
@@ -43,31 +58,32 @@ export async function ask(question: string, opt: AskOptions): Promise<Result> {
     const sentences = bestSentences(q, top.body, 2, top.heading);
     return done({
       status: 'answered', answer: sentences.join(' '),
-      citations: [{ ref: top.ref, title: top.title, heading: top.heading, quote: sentences[0] }], sources: [top],
+      citations: [{ ref: top.ref, title: top.title, heading: top.heading, quote: sentences[0], version: top.version }], sources: [top],
     });
   }
 
-  // 3. Ask the AI, using only the sections found
-  let reply: string;
+  // 3. Ask the AI, using only the sections found (earlier turns are context, not sources)
+  let reply;
   try {
-    reply = await opt.llm.complete(systemPrompt(opt.org), userPrompt(q, hits));
+    reply = await opt.llm.complete(systemPrompt(opt.org), userPrompt(q, hits, history));
   } catch (e) {
     throw new Error(`The AI couldn't be reached: ${(e as Error).message}`);
   }
+  const usage = { tokensIn: reply.inputTokens ?? 0, tokensOut: reply.outputTokens ?? 0 };
   let ai;
-  try { ai = parseAnswer(reply); } catch {
-    return done({ status: 'unverified', answer: UNVERIFIED, citations: [], sources: hits.slice(0, 2) });
+  try { ai = parseAnswer(reply.text); } catch {
+    return done({ ...usage, status: 'unverified', answer: UNVERIFIED, citations: [], sources: hits.slice(0, 2) });
   }
-  if (!ai.found) return done({ status: 'not_covered', answer: NOT_COVERED, citations: [], sources: closest });
+  if (!ai.found) return done({ ...usage, status: 'not_covered', answer: NOT_COVERED, citations: [], sources: closest });
 
   // 4. Check every citation: the section must be one we sent, and the quote must really be in it
   const { citations, removed } = checkCitations(ai, hits);
   if (!citations.length || !ai.answer.trim()) {
-    return done({ status: 'unverified', answer: UNVERIFIED, citations: [], sources: hits.slice(0, 2), removed });
+    return done({ ...usage, status: 'unverified', answer: UNVERIFIED, citations: [], sources: hits.slice(0, 2), removed });
   }
   const cited = new Set(citations.map(c => c.ref));
   return done({
-    status: 'answered', answer: ai.answer.trim(), citations, removed,
+    ...usage, status: 'answered', answer: ai.answer.trim(), citations, removed,
     sources: hits.filter(h => cited.has(h.ref)),
   });
 }
@@ -100,6 +116,11 @@ export function bestSentences(question: string, body: string, max = 2, heading =
   const scored = sentences.map((s, i) => ({ s, i, c: coverage(groups, new Set([...head, ...words(s).map(stem)])) }));
   const top = [...scored].sort((a, b) => b.c - a.c || a.i - b.i).slice(0, max).filter((x, j) => j === 0 || x.c > 0);
   return top.sort((a, b) => a.i - b.i).map(x => x.s);
+}
+
+/** Estimated cost in dollars, from token counts and prices per million tokens. */
+export function costOf(tokensIn: number, tokensOut: number, priceIn: number, priceOut: number): number {
+  return (tokensIn * priceIn + tokensOut * priceOut) / 1_000_000;
 }
 
 export type { Hit };

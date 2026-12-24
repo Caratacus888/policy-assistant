@@ -1,5 +1,6 @@
 # Infection Prevention and Control Policy
 Code: INF
+Review date: 2027-09-30
 
 ## 1. Purpose
 This policy sets out how Larchmere House prevents and controls the spread of infection to protect residents, staff and visitors.

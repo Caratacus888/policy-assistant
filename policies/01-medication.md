@@ -1,5 +1,6 @@
 # Medication Policy
 Code: MED
+Review date: 2027-06-30
 
 ## 1. Purpose
 This policy explains how staff at Larchmere House order, store, give and record residents' medication safely. Only staff who have completed medication training and been signed off as competent by the deputy manager may give medication.

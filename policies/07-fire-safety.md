@@ -1,5 +1,6 @@
 # Fire Safety Policy
 Code: FIR
+Review date: 2026-11-30
 
 ## 1. Purpose
 This policy explains how Larchmere House prevents fires and keeps residents, staff and visitors safe if a fire happens.

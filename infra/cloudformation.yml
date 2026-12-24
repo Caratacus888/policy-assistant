@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Policy assistant on AWS: the app on ECS Fargate behind a load balancer, PostgreSQL 17 with
+  pgvector on RDS, and every password and key in Secrets Manager. See infra/README.md.
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: The app's image in ECR, e.g. 123456789012.dkr.ecr.eu-west-2.amazonaws.com/policy-assistant:latest
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two public subnets in different zones, for the load balancer.
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two private subnets in different zones, with a NAT gateway so the app can reach the Claude API.
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM certificate for HTTPS. Leave empty to serve plain HTTP while testing.
+  AdminEmail:
+    Type: String
+    Description: Email for the first manager account. Its password is generated and kept in Secrets Manager.
+  AnthropicApiKey:
+    Type: String
+    NoEcho: true
+    Description: Claude API key. Stored in Secrets Manager, never in the app's settings.
+  OrgName:
+    Type: String
+    Default: Larchmere House
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+
+Conditions:
+  UseHttps: !Not [!Equals [!Ref CertificateArn, '']]
+
+Resources:
+  # ---------- Network: internet -> load balancer -> app -> database ----------
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Policy assistant load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Policy assistant app, reachable only from the load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 3000, ToPort: 3000, SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup }
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Policy assistant database, reachable only from the app
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref AppSecurityGroup }
+
+  # ---------- Database ----------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Policy assistant database subnets
+      SubnetIds: !Ref PrivateSubnetIds
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      EngineVersion: '17'
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: policy
+      MasterUsername: policy
+      ManageMasterUserPassword: true   # RDS creates the password and keeps it in Secrets Manager
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DbSecurityGroup]
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 7
+      DeletionProtection: true
+      AutoMinorVersionUpgrade: true
+
+  # ---------- Secrets ----------
+  AnthropicKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Claude API key for the policy assistant
+      SecretString: !Ref AnthropicApiKey
+
+  AdminPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Password for the policy assistant's first manager account
+      GenerateSecretString:
+        PasswordLength: 24
+        ExcludePunctuation: true
+
+  # ---------- Permissions ----------
+  ExecutionRole:   # used by ECS to pull the image, read the secrets and write logs
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-app-secrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !GetAtt Database.MasterUserSecret.SecretArn
+                  - !Ref AnthropicKeySecret
+                  - !Ref AdminPasswordSecret
+
+  TaskRole:        # what the app itself may do: nothing beyond the network
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+
+  # ---------- The app ----------
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/policy-assistant
+      RetentionInDays: 30
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: policy-assistant
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: policy-assistant
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '1024'
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: app
+          Image: !Ref ImageUri
+          Essential: true
+          PortMappings: [{ ContainerPort: 3000 }]
+          Environment:
+            - { Name: DB_HOST, Value: !GetAtt Database.Endpoint.Address }
+            - { Name: DB_NAME, Value: policy }
+            - { Name: DATABASE_SSL, Value: require }
+            - { Name: DATABASE_SSL_CA, Value: /app/rds-ca.pem }
+            - { Name: COOKIE_SECURE, Value: !If [UseHttps, 'true', 'false'] }
+            - { Name: ADMIN_EMAIL, Value: !Ref AdminEmail }
+            - { Name: ORG_NAME, Value: !Ref OrgName }
+          Secrets:
+            - { Name: DB_SECRET_JSON, ValueFrom: !GetAtt Database.MasterUserSecret.SecretArn }
+            - { Name: ANTHROPIC_API_KEY, ValueFrom: !Ref AnthropicKeySecret }
+            - { Name: ADMIN_PASSWORD, ValueFrom: !Ref AdminPasswordSecret }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: app
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Ref PublicSubnetIds
+      SecurityGroups: [!Ref LoadBalancerSecurityGroup]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 3000
+      TargetType: ip
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: !If
+        - UseHttps
+        - [{ Type: redirect, RedirectConfig: { Protocol: HTTPS, Port: '443', StatusCode: HTTP_301 } }]
+        - [{ Type: forward, TargetGroupArn: !Ref TargetGroup }]
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: UseHttps
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      Certificates: [{ CertificateArn: !Ref CertificateArn }]
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref TargetGroup }]
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: HttpListener
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups: [!Ref AppSecurityGroup]
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - { ContainerName: app, ContainerPort: 3000, TargetGroupArn: !Ref TargetGroup }
+
+Outputs:
+  AppUrl:
+    Description: The app's address
+    Value: !Sub
+      - ${Scheme}://${LoadBalancer.DNSName}
+      - { Scheme: !If [UseHttps, https, http] }
+  AdminPasswordSecretArn:
+    Description: Where to find the first manager's password (Secrets Manager)
+    Value: !Ref AdminPasswordSecret
+  LogGroup:
+    Description: The app's logs (CloudWatch)
+    Value: !Ref LogGroup

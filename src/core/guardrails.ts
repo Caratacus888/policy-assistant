@@ -56,7 +56,7 @@ export function checkCitations(ai: AiAnswer, hits: Hit[]): { citations: Citation
     if (!hit || !quoteIsIn(c.quote, hit.body)) { removed++; continue; }
     if (seen.has(key)) continue;
     seen.add(key);
-    citations.push({ ref: hit.ref, title: hit.title, heading: hit.heading, quote: c.quote.trim() });
+    citations.push({ ref: hit.ref, title: hit.title, heading: hit.heading, quote: c.quote.trim(), version: hit.version });
   }
   return { citations, removed };
 }

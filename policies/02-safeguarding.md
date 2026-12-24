@@ -1,5 +1,6 @@
 # Safeguarding Adults Policy
 Code: SAF
+Review date: 2027-03-31
 
 ## 1. Purpose
 Every member of staff has a duty to protect residents from abuse and neglect. Abuse can be physical, emotional, sexual, financial, discriminatory or neglect, and it can come from anyone, including staff, visitors or other residents.

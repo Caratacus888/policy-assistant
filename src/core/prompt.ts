@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Hit } from './types';
+import type { Hit, Turn } from './types';
 
 export function systemPrompt(org: string): string {
   return [
@@ -14,11 +14,14 @@ export function systemPrompt(org: string): string {
   ].join('\n');
 }
 
-export function userPrompt(question: string, hits: Hit[]): string {
+export function userPrompt(question: string, hits: Hit[], history: Turn[] = []): string {
+  const earlier = history.length
+    ? `<conversation>\nEarlier in this conversation, for context only. Answer the new question from the sources, not from these earlier answers.\n${history.map(t => `Q: ${t.question}\nA: ${t.answer}`).join('\n')}\n</conversation>\n\n`
+    : '';
   const sources = hits
     .map(h => `<source ref="${h.ref}" policy="${esc(h.title)}" section="${esc(h.heading)}">\n${h.body}\n</source>`)
     .join('\n');
-  return `<sources>\n${sources}\n</sources>\n\n<question>\n${question}\n</question>\n\n`
+  return `${earlier}<sources>\n${sources}\n</sources>\n\n<question>\n${question}\n</question>\n\n`
     + 'Reply with JSON in exactly this shape:\n'
     + '{"found": true, "answer": "the answer", "citations": [{"ref": "MED-3", "quote": "a sentence copied exactly from that source"}]}';
 }

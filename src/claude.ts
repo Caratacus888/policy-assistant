@@ -1,10 +1,10 @@
 // Calls to the Claude API (answers) and an embeddings API (vector search).
-import type { Llm } from './core/types';
+import type { Llm, LlmReply } from './core/types';
 
 export class ClaudeLlm implements Llm {
   constructor(private key: string, private model = 'claude-sonnet-5-5') {}
 
-  async complete(system: string, user: string): Promise<string> {
+  async complete(system: string, user: string): Promise<LlmReply> {
     const body = JSON.stringify({ model: this.model, max_tokens: 800, temperature: 0, system, messages: [{ role: 'user', content: user }] });
     for (let attempt = 1; ; attempt++) {
       const res = await fetch('https://api.anthropic.com/v1/messages', {
@@ -14,9 +14,12 @@ export class ClaudeLlm implements Llm {
       });
       // Busy or rate-limited: wait and try once more
       if ((res.status === 429 || res.status >= 500) && attempt < 2) { await new Promise(r => setTimeout(r, 1500)); continue; }
-      const data = await res.json() as { content?: { type: string; text?: string }[]; error?: { message?: string } };
+      const data = await res.json() as { content?: { type: string; text?: string }[]; usage?: { input_tokens?: number; output_tokens?: number }; error?: { message?: string } };
       if (!res.ok) throw new Error(data.error?.message ?? `Claude API returned ${res.status}`);
-      return (data.content ?? []).filter(c => c.type === 'text').map(c => c.text).join('');
+      return {
+        text: (data.content ?? []).filter(c => c.type === 'text').map(c => c.text).join(''),
+        inputTokens: data.usage?.input_tokens, outputTokens: data.usage?.output_tokens,
+      };
     }
   }
 }

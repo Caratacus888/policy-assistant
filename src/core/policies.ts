@@ -16,6 +16,7 @@ export interface Section {
 export interface Policy {
   code: string;     // e.g. "MED"
   title: string;    // e.g. "Medication Policy"
+  reviewDate?: string; // next review due, YYYY-MM-DD, from a "Review date:" line
   sections: Section[];
 }
 
@@ -31,6 +32,7 @@ export function parsePolicy(markdown: string, fallbackTitle = 'Untitled policy')
   const lines = markdown.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
   let title = '';
   let code = '';
+  let reviewDate: string | undefined;
   const raw: { heading: string; lines: string[] }[] = [];
   let current: { heading: string; lines: string[] } | null = null;
 
@@ -40,6 +42,8 @@ export function parsePolicy(markdown: string, fallbackTitle = 'Untitled policy')
     const codeLine = line.match(/^Code:\s*([A-Za-z]{2,6})\s*$/);
     if (h1 && !title) { title = h1[1].trim(); continue; }
     if (codeLine && !code) { code = codeLine[1].toUpperCase(); continue; }
+    const review = line.match(/^Review date:\s*(\d{4}-\d{2}-\d{2})\s*$/i);
+    if (review && !reviewDate && !current) { reviewDate = review[1]; continue; }
     if (h2) { current = { heading: h2[1].trim(), lines: [] }; raw.push(current); continue; }
     if (!current) { current = { heading: '', lines: [] }; raw.push(current); }
     current.lines.push(line);
@@ -64,7 +68,7 @@ export function parsePolicy(markdown: string, fallbackTitle = 'Untitled policy')
     if (seen.has(s.ref)) { s.num = i + 1; s.ref = `${code}-${s.num}`; }
     seen.add(s.ref);
   });
-  return { code, title, sections };
+  return { code, title, reviewDate, sections };
 }
 
 function chunkByParagraph(text: string): { heading: string; body: string }[] {

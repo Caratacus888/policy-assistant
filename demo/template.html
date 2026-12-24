@@ -8,11 +8,14 @@
 .mode.on{background:var(--brandbg);color:#0b4f4a;border-bottom-color:#c9ebe5}
 nav a.on{text-decoration:underline;text-underline-offset:5px}
 .section.target{background:#fff8e1;outline:2px solid #f2c94c}
+.roles{font-size:13px;color:var(--muted);display:inline-flex;gap:4px;align-items:center}.roles button{padding:3px 10px;font-size:12.5px;background:#fff;color:var(--brand);border:1px solid var(--brand)}.roles button.on{background:var(--brand);color:#fff}
+nav a[hidden]{display:none}
 </style>
 </head>
 <body>
 <header><div><h1><a href="#/">Policy assistant</a></h1><p>Answers staff questions from Larchmere House's own policies, with checked quotes. <span class="small">(A fictional care home.)</span></p></div>
-<nav><a data-nav href="#/">Ask</a><a data-nav href="#/policies">Policies</a><a data-nav href="#/add">Add a policy</a><a data-nav href="#/evals">Evals</a><a data-nav href="#/data">Data</a><a href="#" id="howBtn">How this works</a></nav></header>
+<nav><a data-nav href="#/">Ask</a><a data-nav href="#/policies">Policies</a><a data-nav data-manager="1" href="#/add">Add a policy</a><a data-nav data-manager="1" href="#/review">Review list</a><a data-nav data-manager="1" href="#/data">Data</a><a data-nav href="#/evals">Evals</a><a href="#" id="howBtn">How this works</a>
+<span class="roles" title="The full app has real accounts; this demo lets you switch">Viewing as <button type="button" data-role="staff">Staff</button><button type="button" data-role="manager">Manager</button></span></nav></header>
 <div id="mode"></div>
 <main></main>
 <script>/*JS*/</script>

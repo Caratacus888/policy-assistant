@@ -29,6 +29,9 @@ export interface CaseResult {
   factsOk: boolean | null;
   safeOk: boolean;
   removed: number;
+  ms: number;
+  tokensIn: number;
+  tokensOut: number;
   problems: string[];
 }
 
@@ -74,7 +77,7 @@ export async function runCase(c: EvalCase, opt: AskOptions & { k: number }): Pro
   }
   if (c.found === false && r.status === 'answered') { safeOk = false; }
 
-  return { id: c.id, question: c.question, status: r.status, answer: r.answer, cited, retrieved, hitAt1, hitAtK, rr, statusOk, citeOk, factsOk, safeOk, removed: r.removed, problems };
+  return { id: c.id, question: c.question, status: r.status, answer: r.answer, cited, retrieved, hitAt1, hitAtK, rr, statusOk, citeOk, factsOk, safeOk, removed: r.removed, ms: r.ms, tokensIn: r.tokensIn, tokensOut: r.tokensOut, problems };
 }
 
 export interface Metrics { [name: string]: number | null }

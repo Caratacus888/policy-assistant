@@ -3,7 +3,9 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { parsePolicy, codeFromTitle } from '../src/core/policies';
 import { parseAnswer, userPrompt } from '../src/core/prompt';
 import { checkCitations, quoteIsIn, notesFor, looksLikeInjection, URGENT, INDIVIDUAL, NOT_COVERED, UNVERIFIED, OFF_TOPIC } from '../src/core/guardrails';
-import { ask, retrieve } from '../src/core/answer';
+import { ask, retrieve, isFollowUp, costOf } from '../src/core/answer';
+import { pdfToMarkdown, wordHtmlToMarkdown } from '../src/core/extract';
+import { readPolicyFile } from '../src/files';
 import { MemoryStore } from '../src/core/memory-store';
 import { runEvals, summarise, type EvalCase } from '../src/core/evals';
 import { resultHtml } from '../src/core/render';
@@ -12,8 +14,10 @@ import type { Llm } from '../src/core/types';
 const policies = readdirSync('policies').sort().map(f => parsePolicy(readFileSync(`policies/${f}`, 'utf8')));
 const store = new MemoryStore(policies);
 const org = 'Larchmere House';
-const fakeLlm = (reply: string | (() => string)): Llm & { complete: ReturnType<typeof vi.fn> } =>
-  ({ complete: vi.fn(async () => (typeof reply === 'function' ? reply() : reply)) });
+const fakeLlm = (reply: string | (() => string)) => {
+  const complete = vi.fn(async (_system: string, _user: string) => ({ text: typeof reply === 'function' ? reply() : reply, inputTokens: 1200, outputTokens: 80 }));
+  return { complete } satisfies Llm;
+};
 
 describe('splitting policies into sections', () => {
   it('reads the title, code and numbered sections', () => {
@@ -25,6 +29,9 @@ describe('splitting policies into sections', () => {
   it('makes a code from the title when there is no Code line', () => {
     expect(codeFromTitle('Lone Working Policy')).toBe('LON');
     expect(parsePolicy('# Lone Working Policy\n\n## 1. Purpose\nStay safe.').sections[0].ref).toBe('LON-1');
+  });
+  it('reads the review date', () => {
+    expect(policies.find(p => p.code === 'FIR')!.reviewDate).toBe('2026-11-30');
   });
   it('splits a document with no headings into chunks of about 150 words', () => {
     const para = Array(60).fill('word').join(' ');
@@ -133,6 +140,78 @@ describe('answering', () => {
   it('escapes HTML in questions and answers', async () => {
     const r = await ask('<script>alert(1)</script> MAR charts kept?', { searcher: store, llm: null, org });
     expect(resultHtml(r, ref => `#${ref}`)).not.toMatch(/<script>/);
+  });
+});
+
+describe('follow-up questions', () => {
+  const history = [{ question: 'What should I do if a resident refuses their tablets?', answer: 'Record it as R and tell the senior on shift.' }];
+  it('spots a question that leans on the last one', () => {
+    expect(isFollowUp('What if they refuse again?', history)).toBe(true);
+    expect(isFollowUp('How long are MAR charts kept after a resident leaves the home?', history)).toBe(false);
+    expect(isFollowUp('What if they refuse again?', [])).toBe(false);
+    expect(isFollowUp('What is the wifi password?', history)).toBe(false);
+  });
+  it('treats a new, unrelated question in a conversation as new, so it is still declined', async () => {
+    const r = await ask('What is the wifi password?', { searcher: store, llm: null, org, history });
+    expect(r.followUp).toBe(false);
+    expect(r.status).toBe('not_covered');
+  });
+  it('searches a follow-up together with the previous question, and gives the AI the earlier turns as context only', async () => {
+    const llm = fakeLlm(JSON.stringify({ found: true, answer: 'The senior on shift contacts their GP the same day.', citations: [{ ref: 'MED-3', quote: "the senior on shift must contact the resident's GP or pharmacist for advice the same day" }] }));
+    const r = await ask('What if they do it again tomorrow?', { searcher: store, llm, org, history });
+    expect(r.followUp).toBe(true);
+    expect(r.status).toBe('answered');
+    const user = llm.complete.mock.calls[0][1];
+    expect(user).toMatch(/<conversation>[\s\S]*for context only[\s\S]*refuses their tablets/);
+    expect(user).toMatch(/<source ref="MED-3"/);
+  });
+  it('without the earlier question, the same follow-up finds nothing to answer from', async () => {
+    const r = await ask('What if they do it again tomorrow?', { searcher: store, llm: null, org });
+    expect(r.status).toBe('not_covered');
+  });
+});
+
+describe('cost tracking', () => {
+  it('records the tokens each AI answer used', async () => {
+    const r = await ask('How long are MAR charts kept?', { searcher: store, llm: fakeLlm(JSON.stringify({ found: true, answer: '8 years.', citations: [{ ref: 'MED-6', quote: 'MAR charts are kept for 8 years after a resident leaves the home.' }] })), org });
+    expect([r.tokensIn, r.tokensOut]).toEqual([1200, 80]);
+  });
+  it('works out the cost from prices per million tokens', () => {
+    expect(costOf(1_000_000, 100_000, 3, 15)).toBeCloseTo(4.5);
+  });
+  it('uses no tokens when the AI is not called', async () => {
+    const r = await ask('What is the wifi password?', { searcher: store, llm: fakeLlm('{}'), org });
+    expect(r.tokensIn).toBe(0);
+  });
+});
+
+describe('PDF and Word files', () => {
+  it('reads a PDF, finding the title and headings from the text size', async () => {
+    const p = parsePolicy(await readPolicyFile('lone-working.pdf', new Uint8Array(readFileSync('tests/fixtures/lone-working.pdf'))));
+    expect(p.title).toBe('Lone Working Policy');
+    expect(p.sections.map(s => s.heading)).toEqual(['1. Purpose', '2. Night checks', '3. Personal alarms']);
+    expect(p.sections[1].body).toMatch(/every 2 hours\. If the on-call manager cannot reach/);
+  });
+  it('reads a Word file, keeping its title, headings and lists', async () => {
+    const p = parsePolicy(await readPolicyFile('lone-working.docx', new Uint8Array(readFileSync('tests/fixtures/lone-working.docx'))));
+    expect(p.title).toBe('Lone Working Policy');
+    expect(p.sections.map(s => s.ref)).toEqual(['LON-1', 'LON-2', 'LON-3']);
+    expect(p.sections[2].body).toMatch(/- Keys are signed out/);
+  });
+  it('turns a short numbered line into a heading even when it is not bigger', () => {
+    const md = pdfToMarkdown([
+      { text: 'Parking Policy', size: 18, y: 800, page: 1 },
+      { text: '1. Spaces', size: 10, y: 770, page: 1 },
+      { text: 'Staff park in bay C.', size: 10, y: 755, page: 1 },
+    ]);
+    expect(md).toBe('# Parking Policy\n\n## 1. Spaces\n\nStaff park in bay C.');
+  });
+  it('turns Word HTML into markdown', () => {
+    expect(wordHtmlToMarkdown('<h1 class="title">Fire &amp; Safety</h1><h1>1. Alarm</h1><p>Tested <strong>Fridays</strong>.</p><ul><li>One</li><li>Two</li></ul>'))
+      .toBe('# Fire & Safety\n\n## 1. Alarm\n\nTested Fridays.\n\n- One\n- Two');
+  });
+  it('refuses other file types', async () => {
+    await expect(readPolicyFile('old.doc', new Uint8Array([1, 2]))).rejects.toThrow(/\.docx/);
   });
 });
 
