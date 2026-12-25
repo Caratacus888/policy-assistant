@@ -267,7 +267,13 @@ async function readFile(file: File): Promise<string> {
 
 function wire() {
   $('#askForm')?.addEventListener('submit', e => { e.preventDefault(); doAsk($<HTMLTextAreaElement>('#q')!.value); });
-  $('#newQ')?.addEventListener('click', () => { thread = []; current = null; });
+  $('#newQ')?.addEventListener('click', e => {
+    // Already on the Ask page, so the address doesn't change: clear the conversation and redraw here
+    e.preventDefault();
+    thread = []; current = null;
+    if (location.hash && location.hash !== '#/') location.hash = '#/'; else render();
+    $<HTMLTextAreaElement>('#q')?.focus();
+  });
   document.querySelectorAll<HTMLButtonElement>('[data-example]').forEach(b => b.onclick = () => doAsk(b.dataset.example!));
   document.querySelectorAll<HTMLButtonElement>('[data-fb]').forEach(b => b.onclick = () => {
     const last = history[history.length - 1];
