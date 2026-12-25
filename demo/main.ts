@@ -9,6 +9,8 @@ import { h, resultHtml, highlightQuote, threadHtml, textHtml, EXAMPLES, type Lin
 import { HOW_IT_WORKS } from '../src/core/how';
 import { pdfToMarkdown, wordHtmlToMarkdown, WORD_STYLE_MAP, SUPPORTED } from '../src/core/extract';
 import { pdfLines } from '../src/pdf';
+import { FAQ_CODE, addAnswerSection, answeredFrom, faqMarkdown, questionKey, suggestHeading } from '../src/core/gaps';
+import { OFF_TOPIC } from '../src/core/guardrails';
 // @ts-expect-error: mammoth's browser build has no type declarations
 import mammoth from 'mammoth/mammoth.browser.js';
 import type { Llm, Result, Turn } from '../src/core/types';
@@ -29,17 +31,18 @@ const versionOf = (code: string) => docs.find(d => d.policy.code === code)?.vers
 
 let llm: Llm | null = null;
 let role: 'staff' | 'manager' = 'manager';
-const history: (Result & { feedback?: 'up' | 'down' })[] = [];
+const history: (Result & { feedback?: 'up' | 'down'; at: number })[] = [];
 let thread: Turn[] = [];
 let current: Result | null = null;
 let flash: [string, 'ok' | 'err'] | null = null;
 let evalRun: { results: CaseResult[]; running: boolean; mode: string; stop?: boolean } | null = null;
 let busy = false;
-const notes: { question: string; note: string; code: string; added: string; done?: string }[] = [];
+const answered: { key: string; question: string; ref: string; verified: boolean; at: number }[] = [];
+let check: Result | null = null; // the question asked again after an answer was added
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T | null;
 const link: LinkFn = (ref, quote) => `#/p/${ref.split('-')[0]}?s=${ref}${quote ? `&hl=${encodeURIComponent(quote)}` : ''}`;
-const MANAGER_PAGES = ['/add', '/review', '/data'];
+const MANAGER_PAGES = ['/add', '/answer', '/data'];
 
 function route(): { path: string; params: URLSearchParams } {
   const raw = location.hash.slice(1) || '/';
@@ -58,7 +61,7 @@ function render() {
   else if (path === '/add') body = addView();
   else if (path === '/evals') body = evalsView();
   else if (path === '/data') body = dataView();
-  else if (path === '/review') body = reviewView();
+  else if (path === '/answer') body = answerView(params);
   else body = '<section class="card">Page not found.</section>';
   const f = flash ? `<div class="flash ${flash[1] === 'err' ? 'err' : ''}">${h(flash[0])}</div>` : '';
   flash = null;
@@ -154,28 +157,46 @@ function dataView(): string {
   const ms = history.map(x => x.ms).sort((a, b) => a - b);
   const avg = ms.length ? Math.round(ms.reduce((a, b) => a + b, 0) / ms.length) : 0;
   const p95 = ms.length ? ms[Math.min(ms.length - 1, Math.floor(ms.length * 0.95))] : 0;
-  const gaps = [...new Set(history.filter(x => x.status === 'not_covered').map(x => x.question))];
+  const gaps = openGaps();
   const counts = new Map<string, number>();
   history.forEach(x => x.citations.forEach(c => counts.set(c.ref, (counts.get(c.ref) ?? 0) + 1)));
   const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 5);
   return `<div class="kpis"><div><b>${n}</b>questions asked</div><div><b>${pct('answered')}%</b>answered</div><div><b>${pct('not_covered')}%</b>not covered</div><div><b>${up}/${up + down}</b>marked helpful</div></div>
     <div class="kpis"><div><b>${avg} ms</b>average response</div><div><b>${p95} ms</b>slowest 5% (p95)</div><div><b>${history.filter(x => x.mode === 'ai' && x.status !== 'not_covered').length}</b>AI answers</div><div><b>–</b>AI cost (the full app works it out from token counts)</div></div>
-    <section class="card"><h3>Questions the policies don't cover</h3><p class="small muted">These show where the policies may have gaps. Add one to the review list so it's looked at in the next policy review.</p>
-    ${gaps.length ? `<table>${gaps.map(g => `<tr><td>${h(g)}</td><td>${notes.some(x => x.question === g) ? '<span class="badge grey">On the review list</span>' : `<button class="ghost" data-note="${h(g)}">Add to review list</button>`}</td></tr>`).join('')}</table>` : '<p class="muted">None yet. Try asking something the policies don\'t cover.</p>'}</section>
+    <section class="card"><h3>Questions the policies don't cover</h3><p class="small muted">Most asked first. Answer one and it's added to a policy, then checked; it comes off the list once the app can answer it.</p>
+    ${gaps.length ? `<table><tr><th>Question</th><th>Asked</th><th></th></tr>${gaps.map(g => `<tr><td>${h(g.question)}</td><td>${g.times} time${g.times === 1 ? '' : 's'}</td><td><a class="btnlink" href="#/answer?q=${encodeURIComponent(g.question)}">Answer it</a></td></tr>`).join('')}</table>` : '<p class="muted">None yet. Try asking something the policies don\'t cover, like "Can I park in the staff car park overnight?"</p>'}</section>
+    ${answered.length ? `<section class="card"><h3>Recently answered</h3><table>${[...answered].reverse().map(a => `<tr><td>${h(a.question)}</td><td><a href="${h(link(a.ref))}">${h(a.ref)}</a></td><td>${a.verified ? '<span class="badge green">Checked: now answered</span>' : '<span class="badge amber">Saved, still not answered</span>'}</td></tr>`).join('')}</table></section>` : ''}
     <section class="card"><h3>Most used sections</h3>${top.length ? `<ul class="plain">${top.map(([ref, c]) => `<li><a href="${h(link(ref))}">${h(ref)}</a>: ${c}</li>`).join('')}</ul>` : '<p class="muted">None yet.</p>'}
     <p class="small muted">Answers hidden because they couldn't be checked: ${history.filter(x => x.status === 'unverified').length}. Citations removed by the checks: ${history.reduce((a, x) => a + x.removed, 0)}. This demo counts this visit only; the full app keeps it in the database, by person.</p></section>`;
 }
 
-function reviewView(): string {
-  const open = notes.filter(x => !x.done), done = notes.filter(x => x.done);
-  const row = (x: typeof notes[number]) => `<tr><td>${h(x.question)}${x.note ? `<div class="small muted">${h(x.note)}</div>` : ''}</td><td>${x.code ? `<a href="#/p/${h(x.code)}">${h(x.code)}</a>` : '<span class="muted">New policy?</span>'}</td><td class="small">${h(x.added)}</td>
-    <td>${x.done ? `<span class="small muted">Done ${h(x.done)}</span>` : `<button class="ghost" data-done="${notes.indexOf(x)}">Mark done</button>`}</td></tr>`;
-  return `<section class="card"><h3>Review list</h3><p class="muted">Questions staff asked that the policies didn't answer, saved for the next policy review. Add them from the Data page, or here.</p>
-    ${open.length ? `<table><tr><th>Question</th><th>Policy</th><th>Added</th><th></th></tr>${open.map(row).join('')}</table>` : '<p class="muted">Nothing waiting.</p>'}</section>
-    <section class="card"><h3>Add a note</h3><form id="noteForm"><label>Question or gap<input id="nq" required maxlength="1000"></label>
-    <div class="grid2"><label>Policy to update<select id="ncode"><option value="">A new policy</option>${docs.map(d => `<option value="${h(d.policy.code)}">${h(d.policy.code)} · ${h(d.policy.title)}</option>`).join('')}</select></label>
-    <label>Note <span class="hint">optional</span><input id="nnote" maxlength="2000"></label></div><button type="submit">Add</button></form></section>
-    ${done.length ? `<section class="card"><h3>Done</h3><table>${done.map(row).join('')}</table></section>` : ''}`;
+/** Uncovered questions, grouped so the same question counts once, most asked first; answered ones drop off. */
+function openGaps() {
+  const groups = new Map<string, { question: string; times: number; last: number }>();
+  for (const x of history) {
+    if (x.status !== 'not_covered' || x.answer === OFF_TOPIC) continue;
+    const k = questionKey(x.question), g = groups.get(k);
+    groups.set(k, { question: x.question, times: (g?.times ?? 0) + 1, last: x.at });
+  }
+  return [...groups].filter(([k, g]) => !answered.some(a => a.key === k && a.verified && a.at >= g.last))
+    .map(([, g]) => g).sort((a, b) => b.times - a.times || b.last - a.last);
+}
+
+function answerView(params: URLSearchParams): string {
+  const q = params.get('q') ?? '';
+  if (check) {
+    const r = check; check = null;
+    return `<p><a href="#/data">← Back to the Data page</a></p><h3 style="margin:4px 0 10px">The check: the question asked again</h3>${resultHtml(r, link)}`;
+  }
+  if (!q) return '<section class="card">Choose a question on the Data page.</section>';
+  const hasFaq = docs.some(d => d.policy.code === FAQ_CODE);
+  return `<p><a href="#/data">← Back to the Data page</a></p><section class="card"><h3>Answer a question the policies don't cover</h3>
+    <p class="q" style="font-size:16px;font-weight:600">“${h(q)}”</p>
+    <p class="muted">Your answer is added to a policy as a new section and saved as a new version, so the change is on record. The app then asks the question again to check it can answer it before taking it off the list.</p>
+    <form id="answerForm"><div class="grid2"><label>Add it to<select id="acode">${hasFaq ? '' : `<option value="${FAQ_CODE}">Staff FAQ (new)</option>`}${docs.map(d => `<option value="${h(d.policy.code)}"${d.policy.code === FAQ_CODE ? ' selected' : ''}>${h(d.policy.code)} · ${h(d.policy.title)}</option>`).join('')}</select></label>
+    <label>Section heading<input id="aheading" required maxlength="120" value="${h(suggestHeading(q))}"></label></div>
+    <label>The answer <span class="hint">write it as the policy should say it</span><textarea id="aanswer" rows="5" required maxlength="5000" placeholder="e.g. Staff may leave their cars in bay C overnight. Tell reception your registration number."></textarea></label>
+    <button id="answerBtn" type="submit">Save and check</button></form></section>`;
 }
 
 // ---------------- actions ----------------
@@ -186,16 +207,14 @@ async function doAsk(q: string) {
   try {
     current = await ask(q, { searcher: store, llm, org: ORG, history: thread });
     current.citations.forEach(c => { c.version = versionOf(c.ref.split('-')[0]); });
-    history.push(current);
+    history.push({ ...current, at: Date.now() });
     thread = [...thread, { question: current.question, answer: current.answer }].slice(-4);
   } catch (e) { flash = [(e as Error).message || 'Something went wrong.', 'err']; }
   busy = false; render();
 }
 
-function addPolicy(text: string, title: string, review: string) {
-  const p = parsePolicy(title && !/^#\s/m.test(text) ? `# ${title}\n\n${text}` : text, title || 'Untitled policy');
-  if (!p.sections.length) { flash = ['That document has no text in it.', 'err']; render(); return; }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(review)) p.reviewDate = review;
+/** Saves a policy, keeping the old text as a numbered version. Returns the new version number. */
+function savePolicy(p: Policy, text: string): number {
   const i = docs.findIndex(x => x.policy.code === p.code);
   let version = 1;
   if (i >= 0) {
@@ -205,6 +224,33 @@ function addPolicy(text: string, title: string, review: string) {
     docs[i] = { policy: p, version, updated: today, text };
   } else docs.push({ policy: p, version, updated: today, text });
   store.add(p);
+  return version;
+}
+
+async function answerGap(q: string, code: string, heading: string, answer: string) {
+  if (!heading.trim() || !answer.trim()) { flash = ['Add a heading and the answer.', 'err']; render(); return; }
+  const btn = $<HTMLButtonElement>('#answerBtn'); if (btn) { btn.disabled = true; btn.textContent = 'Saving and checking…'; }
+  const current = docs.find(d => d.policy.code === code)?.text ?? (code === FAQ_CODE ? faqMarkdown(ORG) : '');
+  const { markdown, ref } = addAnswerSection(current, heading, answer);
+  const p = parsePolicy(markdown);
+  const version = savePolicy(p, markdown);
+  try {
+    const r = await ask(q, { searcher: store, llm, org: ORG });
+    r.citations.forEach(c => { c.version = versionOf(c.ref.split('-')[0]); });
+    const ok = answeredFrom(r, p.code, ref);
+    answered.push({ key: questionKey(q), question: q, ref, verified: ok, at: Date.now() });
+    check = r;
+    flash = [ok ? `Added to ${p.title} as ${ref} (version ${version}). Checked: the app now answers this question, so it's off the list.`
+      : `Added to ${p.title} as ${ref} (version ${version}), but the app still couldn't answer the question from it, so it stays on the list. Try using the words staff used in the question, in the heading or the answer.`, ok ? 'ok' : 'err'];
+  } catch (e) { flash = [(e as Error).message, 'err']; }
+  render();
+}
+
+function addPolicy(text: string, title: string, review: string) {
+  const p = parsePolicy(title && !/^#\s/m.test(text) ? `# ${title}\n\n${text}` : text, title || 'Untitled policy');
+  if (!p.sections.length) { flash = ['That document has no text in it.', 'err']; render(); return; }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(review)) p.reviewDate = review;
+  const version = savePolicy(p, text);
   flash = [`${version > 1 ? `Updated "${p.title}" to version ${version}` : `Added "${p.title}"`} with ${p.sections.length} section${p.sections.length === 1 ? '' : 's'}. You can ask questions about it now.`, 'ok'];
   // Changing the address redraws the page (with the message); if it's already there, redraw now
   const target = `#/p/${p.code}`;
@@ -240,15 +286,9 @@ function wire() {
     e.preventDefault();
     addPolicy($<HTMLTextAreaElement>('#text')!.value.trim(), $<HTMLInputElement>('#title')!.value.trim(), $<HTMLInputElement>('#review')!.value);
   });
-  document.querySelectorAll<HTMLButtonElement>('[data-note]').forEach(b => b.onclick = () => {
-    notes.push({ question: b.dataset.note!, note: '', code: '', added: today });
-    flash = ['Added to the review list.', 'ok']; render();
-  });
-  document.querySelectorAll<HTMLButtonElement>('[data-done]').forEach(b => b.onclick = () => { notes[Number(b.dataset.done)].done = today; flash = ['Marked as done.', 'ok']; render(); });
-  $('#noteForm')?.addEventListener('submit', e => {
+  $('#answerForm')?.addEventListener('submit', e => {
     e.preventDefault();
-    notes.push({ question: $<HTMLInputElement>('#nq')!.value.trim(), note: $<HTMLInputElement>('#nnote')!.value.trim(), code: $<HTMLSelectElement>('#ncode')!.value, added: today });
-    flash = ['Added to the review list.', 'ok']; render();
+    answerGap(route().params.get('q') ?? '', $<HTMLSelectElement>('#acode')!.value, $<HTMLInputElement>('#aheading')!.value, $<HTMLTextAreaElement>('#aanswer')!.value);
   });
   $('#runEvals')?.addEventListener('click', runAllEvals);
   $('#stopEvals')?.addEventListener('click', () => { if (evalRun) evalRun.stop = true; });

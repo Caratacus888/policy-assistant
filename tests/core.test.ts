@@ -5,6 +5,7 @@ import { parseAnswer, userPrompt } from '../src/core/prompt';
 import { checkCitations, quoteIsIn, notesFor, looksLikeInjection, URGENT, INDIVIDUAL, NOT_COVERED, UNVERIFIED, OFF_TOPIC } from '../src/core/guardrails';
 import { ask, retrieve, isFollowUp, costOf } from '../src/core/answer';
 import { pdfToMarkdown, wordHtmlToMarkdown } from '../src/core/extract';
+import { addAnswerSection, faqMarkdown, questionKey, suggestHeading } from '../src/core/gaps';
 import { readPolicyFile } from '../src/files';
 import { MemoryStore } from '../src/core/memory-store';
 import { runEvals, summarise, type EvalCase } from '../src/core/evals';
@@ -212,6 +213,30 @@ describe('PDF and Word files', () => {
   });
   it('refuses other file types', async () => {
     await expect(readPolicyFile('old.doc', new Uint8Array([1, 2]))).rejects.toThrow(/\.docx/);
+  });
+});
+
+describe('Answer it', () => {
+  it('counts a question asked slightly differently as the same question', () => {
+    expect(questionKey('Can I park overnight?')).toBe(questionKey("can i park  overnight"));
+  });
+  it('suggests a heading from the question', () => {
+    expect(suggestHeading('Can I park in the staff car park overnight?')).toBe('Parking in the staff car park overnight');
+  });
+  it('adds the answer as the next numbered section', () => {
+    const { markdown, ref } = addAnswerSection(faqMarkdown(org), 'Parking', 'Staff park in bay C.');
+    expect(ref).toBe('FAQ-2');
+    const p = parsePolicy(markdown);
+    expect(p.sections.map(s => s.heading)).toEqual(['1. About this FAQ', '2. Parking']);
+    expect(addAnswerSection(readFileSync('policies/06-visiting.md', 'utf8'), 'Pets', 'Dogs on a lead.').ref).toBe('VIS-7');
+  });
+  it('makes the new section findable, so the question is answered', async () => {
+    const s2 = new MemoryStore(policies);
+    expect((await ask('Can I park in the staff car park overnight?', { searcher: s2, llm: null, org })).status).toBe('not_covered');
+    s2.add(parsePolicy(addAnswerSection(faqMarkdown(org), 'Parking in the staff car park overnight', 'Staff may leave cars in bay C overnight.').markdown));
+    const r = await ask('Can I park in the staff car park overnight?', { searcher: s2, llm: null, org });
+    expect(r.status).toBe('answered');
+    expect(r.citations[0].ref).toBe('FAQ-2');
   });
 });
 

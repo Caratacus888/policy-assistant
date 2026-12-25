@@ -1,5 +1,5 @@
 // The web app. Staff ask questions and read policies; managers also add policies, see the data,
-// keep the review list and manage accounts.
+// answer questions the policies did not cover, and manage accounts.
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,8 @@ import { parsePolicy } from './core/policies';
 import { h, resultHtml, highlightQuote, threadHtml, textHtml, EXAMPLES, type LinkFn } from './core/render';
 import { HOW_IT_WORKS } from './core/how';
 import { SUPPORTED } from './core/extract';
+import { OFF_TOPIC } from './core/guardrails';
+import { FAQ_CODE, addAnswerSection, answeredFrom, faqMarkdown, questionKey, suggestHeading } from './core/gaps';
 import { readPolicyFile } from './files';
 import { sessionCookie, clearCookie, readCookie, SESSION_COOKIE, type User } from './auth';
 
@@ -36,7 +38,7 @@ function layout(c: Ctx, title: string, body: string, flash?: [string, 'ok' | 'er
   const { app, user } = c;
   const mode = app.llm ? '' : '<div class="mode">No ANTHROPIC_API_KEY is set, so answers show the closest policy text instead of an AI-written answer. Add a key to .env for full answers.</div>';
   const mgr = user?.role === 'manager';
-  const nav = user ? `<nav><a href="/">Ask</a><a href="/policies">Policies</a>${mgr ? '<a href="/upload">Add a policy</a><a href="/review">Review list</a><a href="/data">Data</a><a href="/users">Accounts</a>' : ''}
+  const nav = user ? `<nav><a href="/">Ask</a><a href="/policies">Policies</a>${mgr ? '<a href="/upload">Add a policy</a><a href="/data">Data</a><a href="/users">Accounts</a>' : ''}
     <a href="#" onclick="document.getElementById('how').showModal();return false">How this works</a>
     <span class="user">${h(user.name)} (${user.role}) · <form method="post" action="/logout"><button>Sign out</button></form></span></nav>` : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -181,28 +183,40 @@ async function route(c: Ctx): Promise<Out> {
 
   if (path === '/data') return page('Data', await dataPage(app));
 
-  if (path === '/review') {
+  if (path === '/answer') {
     if (post) {
       const f = await readForm(req);
-      if (f.get('done')) { await app.store.finishNote(Number(f.get('done'))); return go('/review', 'Marked as done.'); }
-      const question = (f.get('question') ?? '').trim();
-      if (!question) return go('/review', 'Add the question to review.', 'err');
-      const code = (f.get('code') ?? '').toUpperCase() || null;
-      await app.store.addNote(question.slice(0, 1000), (f.get('note') ?? '').slice(0, 2000), code, user.id);
-      return go(f.get('back') === 'data' ? '/data' : '/review', 'Added to the review list.');
+      const q = (f.get('q') ?? '').trim().slice(0, 1000), code = (f.get('code') ?? '').toUpperCase();
+      const heading = (f.get('heading') ?? '').trim().slice(0, 120), answer = (f.get('answer') ?? '').trim().slice(0, 5000);
+      const back = `/answer?q=${encodeURIComponent(q)}`;
+      if (!q || !heading || !answer) return go(back, 'Add a heading and the answer.', 'err');
+      // Add the answer to the chosen policy as a new numbered section, saved as a new version
+      const current = await app.store.policyText(code) ?? (code === FAQ_CODE ? faqMarkdown(app.config.org) : null);
+      if (!current) return go(back, 'Choose a policy.', 'err');
+      const { markdown, ref } = addAnswerSection(current, heading, answer);
+      const p = parsePolicy(markdown);
+      const { version } = await app.store.add(p, markdown, user.id);
+      // Ask the question again, exactly as staff would, to check the app can now answer it
+      const r = await ask(q, { searcher: app.store, llm: app.llm, org: app.config.org });
+      const ok = answeredFrom(r, p.code, ref);
+      await app.store.recordAnswer(questionKey(q), q, p.code, ref, ok, user.id);
+      const msg = ok
+        ? `Added to ${p.title} as ${ref} (version ${version}). Checked: the app now answers this question, so it's off the list.`
+        : `Added to ${p.title} as ${ref} (version ${version}), but the app still couldn't answer the question from it, so it stays on the list. Try using the words staff used in the question, in the heading or the answer.`;
+      return { html: layout(c, 'Answer it', `<p><a href="/data">← Back to the Data page</a></p><h3 style="margin:4px 0 10px">The check: the question asked again</h3>${resultHtml(r, link)}`, [msg, ok ? 'ok' : 'err']) };
     }
-    const notes = await app.store.notes();
+    const q = (url.searchParams.get('q') ?? '').trim();
+    if (!q) return go('/data');
     const policies = await app.store.policies();
-    const open = notes.filter(n => !n.done_at), done = notes.filter(n => n.done_at);
-    const row = (n: typeof notes[number]) => `<tr><td>${h(n.question)}${n.note ? `<div class="small muted">${h(n.note)}</div>` : ''}</td><td>${n.code ? `<a href="/policies/${h(n.code)}">${h(n.code)}</a>` : '<span class="muted">New policy?</span>'}</td>
-      <td class="small">${h(n.created_at.slice(0, 10))}${n.by ? `<br>${h(n.by)}` : ''}</td><td>${n.done_at ? `<span class="small muted">Done ${h(n.done_at.slice(0, 10))}</span>` : `<form class="inline" method="post" action="/review"><input type="hidden" name="done" value="${n.id}"><button class="ghost">Mark done</button></form>`}</td></tr>`;
-    return page('Review list', `<section class="card"><h3>Review list</h3><p class="muted">Questions staff asked that the policies didn't answer, saved for the next policy review. Add them from the Data page, or here.</p>
-      ${open.length ? `<table><tr><th>Question</th><th>Policy</th><th>Added</th><th></th></tr>${open.map(row).join('')}</table>` : '<p class="muted">Nothing waiting.</p>'}</section>
-      <section class="card"><h3>Add a note</h3><form method="post" action="/review">
-      <label>Question or gap<input name="question" maxlength="1000" required></label>
-      <div class="grid2"><label>Policy to update<select name="code"><option value="">A new policy</option>${policies.map(p => `<option value="${h(p.code)}">${h(p.code)} · ${h(p.title)}</option>`).join('')}</select></label>
-      <label>Note <span class="hint">optional</span><input name="note" maxlength="2000"></label></div><button type="submit">Add</button></form></section>
-      ${done.length ? `<section class="card"><h3>Done</h3><table>${done.map(row).join('')}</table></section>` : ''}`);
+    const hasFaq = policies.some(p => p.code === FAQ_CODE);
+    return page('Answer it', `<p><a href="/data">← Back to the Data page</a></p><section class="card"><h3>Answer a question the policies don't cover</h3>
+      <p class="q" style="font-size:16px;font-weight:600">“${h(q)}”</p>
+      <p class="muted">Your answer is added to a policy as a new section and saved as a new version, so the change is on record. The app then asks the question again to check it can answer it before taking it off the list.</p>
+      <form method="post" action="/answer" data-busy="Saving and checking…"><input type="hidden" name="q" value="${h(q)}">
+      <div class="grid2"><label>Add it to<select name="code">${hasFaq ? '' : `<option value="${FAQ_CODE}">Staff FAQ (new)</option>`}${policies.map(p => `<option value="${h(p.code)}"${p.code === FAQ_CODE ? ' selected' : ''}>${h(p.code)} · ${h(p.title)}</option>`).join('')}</select></label>
+      <label>Section heading<input name="heading" required maxlength="120" value="${h(suggestHeading(q))}"></label></div>
+      <label>The answer <span class="hint">write it as the policy should say it</span><textarea name="answer" rows="5" required maxlength="5000" placeholder="e.g. Staff may leave their cars in bay C overnight. Tell reception your registration number."></textarea></label>
+      <button type="submit">Save and check</button></form></section>`);
   }
 
   if (path === '/users') {
@@ -250,7 +264,8 @@ function uploadForm(): string {
 }
 
 async function dataPage(app: App): Promise<string> {
-  const s = await app.store.stats({ in: app.config.priceIn, out: app.config.priceOut });
+  const s = await app.store.stats({ in: app.config.priceIn, out: app.config.priceOut }, OFF_TOPIC);
+  const answered = await app.store.answeredGaps();
   const t = s.totals;
   const pct = (n: number) => (t.total ? Math.round((100 * n) / t.total) : 0);
   let evals = '<p class="muted">No eval results yet. Run <code>npm run eval</code>.</p>';
@@ -264,9 +279,11 @@ async function dataPage(app: App): Promise<string> {
     <div><b>${pct(t.not_covered)}%</b>not covered</div><div><b>${t.up}/${t.up + t.down}</b>marked helpful</div></div>
   <div class="kpis"><div><b>${t.avg_ms} ms</b>average response</div><div><b>${t.p95_ms} ms</b>slowest 5% (p95)</div>
     <div><b>${money(s.cost)}</b>AI cost so far (estimate)</div><div><b>${money(s.costPerAnswer)}</b>per AI answer</div></div>
-  <section class="card"><h3>Questions the policies don't cover</h3><p class="small muted">These show where the policies may have gaps. Add one to the review list so it's looked at in the next policy review.</p>
-    ${s.gaps.length ? `<table>${s.gaps.map(g => `<tr><td>${h(g.question)}<div class="small muted">${h(g.created_at.slice(0, 16))}${g.asked_by ? ` · ${h(g.asked_by)}` : ''}</div></td>
-      <td>${g.noted ? '<span class="badge grey">On the review list</span>' : `<form class="inline" method="post" action="/review"><input type="hidden" name="question" value="${h(g.question)}"><input type="hidden" name="back" value="data"><button class="ghost">Add to review list</button></form>`}</td></tr>`).join('')}</table>` : '<p class="muted">None yet.</p>'}</section>
+  <section class="card"><h3>Questions the policies don't cover</h3><p class="small muted">Most asked first. Answer one and it's added to a policy, then checked; it comes off the list once the app can answer it.</p>
+    ${s.gaps.length ? `<table><tr><th>Question</th><th>Asked</th><th></th></tr>${s.gaps.map(g => `<tr><td>${h(g.question)}<div class="small muted">last ${h(g.last.slice(0, 16))}${g.askers ? ` · ${h(g.askers)}` : ''}</div></td>
+      <td>${g.times} time${g.times === 1 ? '' : 's'}</td><td><a class="btnlink" href="/answer?q=${encodeURIComponent(g.question)}">Answer it</a></td></tr>`).join('')}</table>` : '<p class="muted">None. Every question asked so far was covered or has been answered.</p>'}</section>
+  ${answered.length ? `<section class="card"><h3>Recently answered</h3><table>${answered.map(a => `<tr><td>${h(a.question)}<div class="small muted">${h(a.answered_at.slice(0, 16))}${a.by ? ` · ${h(a.by)}` : ''}</div></td><td><a href="${h(link(a.ref))}">${h(a.ref)}</a></td>
+      <td>${a.verified ? '<span class="badge green">Checked: now answered</span>' : '<span class="badge amber">Saved, still not answered</span>'}</td></tr>`).join('')}</table></section>` : ''}
   <section class="card"><h3>Most used sections</h3>${s.topRefs.length ? `<ul class="plain">${s.topRefs.map(r => `<li><a href="${h(link(r.ref))}">${h(r.ref)}</a>: ${r.n}</li>`).join('')}</ul>` : '<p class="muted">None yet.</p>'}
     <p class="small muted">Answers hidden because they couldn't be checked: ${t.unverified}. Citations removed by the checks: ${t.removed}. AI tokens used: ${(t.tokens_in + t.tokens_out).toLocaleString()} in ${t.ai_calls} answers. Cost uses $${app.config.priceIn} in / $${app.config.priceOut} out per million tokens (set in .env).</p></section>
   <section class="card"><h3>Questions by person</h3>${s.byUser.length ? `<ul class="plain">${s.byUser.map(u => `<li>${h(u.name)}: ${u.n}</li>`).join('')}</ul>` : '<p class="muted">None yet.</p>'}</section>

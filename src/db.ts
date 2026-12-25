@@ -109,16 +109,20 @@ export async function migrate(db: Db, dim: number): Promise<void> {
     alter table asks add column if not exists thread_id int;
     alter table asks add column if not exists tokens_in int not null default 0;
     alter table asks add column if not exists tokens_out int not null default 0;
-    create table if not exists review_notes (
+    create table if not exists gap_answers (
       id serial primary key,
+      question_key text not null,
       question text not null,
-      note text not null default '',
-      code text,
-      created_by int references users(id) on delete set null,
-      created_at timestamptz not null default now(),
-      done_at timestamptz
+      code text not null,
+      ref text not null,
+      verified boolean not null,
+      answered_by int references users(id) on delete set null,
+      answered_at timestamptz not null default now()
     );`);
 }
+
+/** Same rule as questionKey() in src/core/gaps.ts, so a question asked slightly differently counts once. */
+const KEY_SQL = "trim(regexp_replace(lower(replace(replace(question, '’', ''), '''', '')), '[^a-z0-9]+', ' ', 'g'))";
 
 const toVector = (v: number[]) => `[${v.join(',')}]`;
 const RRF_K = 60;
@@ -268,7 +272,7 @@ export class PgStore implements Searcher {
     await this.db.query('update asks set feedback = $2 where id = $1 and user_id is not distinct from $3', [id, value, userId]);
   }
 
-  async stats(prices: { in: number; out: number }) {
+  async stats(prices: { in: number; out: number }, offTopic = '') {
     const q = <T>(sql: string, params: unknown[] = []) => this.db.query<T>(sql, params).then(r => r.rows);
     const [totals] = await q<{ total: number; answered: number; not_covered: number; unverified: number; up: number; down: number; removed: number; avg_ms: number; p95_ms: number; ai_calls: number; tokens_in: number; tokens_out: number }>(
       `select count(*)::int as total,
@@ -285,10 +289,7 @@ export class PgStore implements Searcher {
               coalesce(sum(tokens_out), 0)::int as tokens_out
        from asks`);
     const cost = (totals.tokens_in * prices.in + totals.tokens_out * prices.out) / 1_000_000;
-    const gaps = await q<{ id: number; question: string; created_at: string; asked_by: string | null; noted: boolean }>(
-      `select a.id, a.question, a.created_at::text, u.name as asked_by,
-              exists (select 1 from review_notes n where n.question = a.question) as noted
-       from asks a left join users u on u.id = a.user_id where a.status = 'not_covered' order by a.created_at desc limit 15`);
+    const gaps = await this.gaps(offTopic);
     const topRefs = await q<{ ref: string; n: number }>(
       'select ref, count(*)::int as n from asks, unnest(refs) as ref group by ref order by n desc, ref limit 5');
     const disliked = await q<{ question: string; answer: string; asked_by: string | null }>(
@@ -298,20 +299,42 @@ export class PgStore implements Searcher {
     return { totals, cost, costPerAnswer: totals.ai_calls ? cost / totals.ai_calls : 0, gaps, topRefs, disliked, byUser };
   }
 
-  // ---- Review list: questions the policies didn't cover, kept for the next policy review ----
-  async addNote(question: string, note: string, code: string | null, by: number | null): Promise<void> {
-    await this.db.query('insert into review_notes (question, note, code, created_by) values ($1, $2, $3, $4)', [question, note, code, by]);
-  }
+  // ---- "Answer it": questions the policies don't cover, and the answers managers add ----
 
-  async notes() {
-    const { rows } = await this.db.query<{ id: number; question: string; note: string; code: string | null; created_at: string; by: string | null; done_at: string | null }>(
-      `select n.id, n.question, n.note, n.code, n.created_at::text, u.name as by, n.done_at::text
-       from review_notes n left join users u on u.id = n.created_by order by n.done_at nulls first, n.created_at desc`);
+  /**
+   * Questions answered "not covered", grouped so the same question asked twice counts once, most asked first.
+   * A question drops off once a manager's answer has been checked, unless someone asks it again later and it still isn't covered.
+   */
+  async gaps(offTopic = '') {
+    const { rows } = await this.db.query<{ key: string; question: string; times: number; last: string; askers: string | null }>(
+      `select * from (
+         select ${KEY_SQL} as key, (array_agg(a.question order by a.created_at desc))[1] as question,
+                count(*)::int as times, max(a.created_at) as last_at, max(a.created_at)::text as last,
+                string_agg(distinct u.name, ', ') as askers
+         from asks a left join users u on u.id = a.user_id
+         where a.status = 'not_covered' and a.answer <> $1
+         group by 1) g
+       where not exists (select 1 from gap_answers ga where ga.question_key = g.key and ga.verified and ga.answered_at >= g.last_at)
+       order by times desc, last_at desc limit 20`, [offTopic]);
     return rows;
   }
 
-  async finishNote(id: number): Promise<void> {
-    await this.db.query('update review_notes set done_at = now() where id = $1 and done_at is null', [id]);
+  /** The current text of a policy, to add a section to. */
+  async policyText(code: string): Promise<string | null> {
+    const { rows } = await this.db.query<{ body: string }>('select body from documents where code = $1', [code.toUpperCase()]);
+    return rows[0]?.body ?? null;
+  }
+
+  async recordAnswer(key: string, question: string, code: string, ref: string, verified: boolean, by: number | null): Promise<void> {
+    await this.db.query('insert into gap_answers (question_key, question, code, ref, verified, answered_by) values ($1, $2, $3, $4, $5, $6)',
+      [key, question, code, ref, verified, by]);
+  }
+
+  async answeredGaps() {
+    const { rows } = await this.db.query<{ question: string; ref: string; verified: boolean; answered_at: string; by: string | null }>(
+      `select g.question, g.ref, g.verified, g.answered_at::text, u.name as by
+       from gap_answers g left join users u on u.id = g.answered_by order by g.answered_at desc limit 10`);
+    return rows;
   }
 }
 

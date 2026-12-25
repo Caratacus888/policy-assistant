@@ -50,3 +50,4 @@ dialog h3{margin-top:0}dialog ol{padding-left:20px}dialog li{margin:6px 0}
 .narrow{max-width:460px;margin:30px auto}
 select{display:block;width:100%;margin-top:5px;font:inherit;padding:9px 11px;border:1px solid #cfd4dc;border-radius:8px;background:#fff;color:var(--ink)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media (max-width:700px){.grid2{grid-template-columns:1fr}}
+a.btnlink{display:inline-block;font-weight:600;font-size:13.5px;background:var(--brand);color:#fff;border-radius:8px;padding:5px 12px;text-decoration:none;white-space:nowrap}

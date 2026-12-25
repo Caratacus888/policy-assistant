@@ -46,7 +46,7 @@ Needs Node.js 20 or later. Nothing else: the database is PGlite, which is real P
 npm install
 cp .env.example .env      # optional: add ANTHROPIC_API_KEY and VOYAGE_API_KEY
 npm start                 # http://localhost:3000 — the first visit asks you to create a manager account
-npm test                  # 58 tests
+npm test                  # 66 tests
 npm run eval              # scores the search and answers
 npm run eval -- --compare # keyword search vs keyword + vector search (needs VOYAGE_API_KEY)
 ```
@@ -63,14 +63,14 @@ To use a PostgreSQL server instead, run `docker compose up`, which starts Postgr
 **For managers**
 - **Add a policy:** upload a PDF, Word (.docx), .md or .txt file, or paste the text. Headings are found from the text size or numbering ("3. Recording") and become sections. Uploading a policy with the same code saves a new version and keeps the old one; answers say which version they came from.
 - **Review dates:** each policy has a next review date, and overdue policies are flagged (care homes must review policies regularly).
-- **Review list:** turn a question the policies didn't cover into a note for the next policy review.
-- **Data:** questions asked, the share answered and not covered, the questions the policies don't cover, the most-used sections, questions by person, unhelpful answers, response time (average and slowest 5%), AI tokens and estimated cost per answer, and the latest eval scores.
+- **Answer it:** the Data page lists the questions the policies didn't cover, most asked first. A manager clicks **Answer it**, writes the answer, and chooses a policy (or a new Staff FAQ). The answer is added as a new section and saved as a new version, then the app asks the question again by itself and only takes it off the list once it can answer it with a checked quote.
+- **Data:** questions asked, the share answered and not covered, the uncovered questions (with how often each was asked), recently answered gaps, the most-used sections, questions by person, unhelpful answers, response time (average and slowest 5%), AI tokens and estimated cost per answer, and the latest eval scores.
 - **Accounts:** staff can ask and read; managers can also add policies, see the data and manage accounts. Passwords are stored as salted scrypt hashes, sign-in sessions use HttpOnly cookies, and repeated wrong passwords are locked out for 10 minutes.
 
 | Folder | What's there |
 | --- | --- |
-| `src/core/` | Shared by the app and the demo: splitting policies into sections, the prompt, the checks, answering and follow-ups, reading PDF and Word text, the evals |
-| `src/db.ts` | PostgreSQL tables, full-text search, pgvector search and rank fusion, versions, the review list, usage |
+| `src/core/` | Shared by the app and the demo: splitting policies into sections, the prompt, the checks, answering and follow-ups, "Answer it", reading PDF and Word text, the evals |
+| `src/db.ts` | PostgreSQL tables, full-text search, pgvector search and rank fusion, versions, uncovered questions and their answers, usage |
 | `src/auth.ts` | Accounts, passwords and sign-in sessions |
 | `src/claude.ts` | Claude API (answers and token counts) and Voyage AI (embeddings) |
 | `src/server.ts` | The web app (Node's built-in HTTP server) |
